@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
+import subprocess
 import sys
 from datetime import datetime, date
 from pathlib import Path
@@ -35,10 +37,11 @@ def iter_node_modules(root: Path) -> Iterable[str]:
             dirnames[:] = []  # stop descending so nested node_modules are ignored
 
 
-def directory_has_newer_file(directory: str, cutoff: date) -> bool:
+def directory_status(directory: str, cutoff: date) -> tuple[bool, date | None]:
     """
-    Return True if any file inside directory has a modification date newer than cutoff.
+    Return (has_newer_file, newest_file_date) for directory.
     """
+    newest: date | None = None
     for dirpath, _, filenames in os.walk(directory):
         for name in filenames:
             file_path = os.path.join(dirpath, name)
@@ -52,9 +55,53 @@ def directory_has_newer_file(directory: str, cutoff: date) -> bool:
                 continue
 
             file_date = datetime.fromtimestamp(mtime).date()
+            if newest is None or file_date > newest:
+                newest = file_date
             if file_date > cutoff:
-                return True
-    return False
+                return True, newest
+    return False, newest
+
+
+def format_date(value: date | None) -> str:
+    if value is None:
+        return "No files found"
+    return value.strftime("%m/%d/%Y")
+
+
+def prompt_for_delete(directory: str) -> bool:
+    while True:
+        response = input("Delete this directory (y/n): ").strip().lower()
+        if response in {"y", "yes"}:
+            return True
+        if response in {"n", "no", ""}:
+            return False
+        print("Please respond with 'y' or 'n'.")
+
+
+def delete_directory_fast(path: Path) -> bool:
+    if not path.exists():
+        print("Directory already deleted.")
+        return True
+
+    if os.name == "nt":
+        result = subprocess.run(
+            ["cmd", "/c", "rd", "/s", "/q", str(path)],
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode == 0:
+            return True
+        print(
+            f"Fast delete failed (falling back to shutil.rmtree): {result.stderr.strip()}",
+            file=sys.stderr,
+        )
+
+    try:
+        shutil.rmtree(path)
+        return True
+    except Exception as exc:  # pylint: disable=broad-except
+        print(f"Failed to delete {path}: {exc}", file=sys.stderr)
+        return False
 
 
 def main() -> int:
@@ -82,8 +129,20 @@ def main() -> int:
         return 1
 
     for node_modules_dir in iter_node_modules(root):
-        if not directory_has_newer_file(node_modules_dir, args.date):
-            print(node_modules_dir, flush=True)
+        has_newer, newest_date = directory_status(node_modules_dir, args.date)
+        if has_newer:
+            continue
+
+        print(node_modules_dir)
+        print(f"  Newest file date: {format_date(newest_date)}")
+
+        if prompt_for_delete(node_modules_dir):
+            if delete_directory_fast(Path(node_modules_dir)):
+                print("  Deleted.\n")
+            else:
+                print("  Failed to delete.\n")
+        else:
+            print("  Skipped.\n")
 
     return 0
 
